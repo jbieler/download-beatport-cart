@@ -1,0 +1,6 @@
+.env
+cart_tracks.txt
+venv/
+.browsers/
+__pycache__/
+*.pyc
