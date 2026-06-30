@@ -2,5 +2,7 @@
 cart_tracks.txt
 venv/
 .browsers/
+.browser_profile/
+debug_*.png
 __pycache__/
 *.pyc

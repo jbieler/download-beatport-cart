@@ -9,6 +9,10 @@ HOME_URL = "https://www.beatport.com"
 CART_URL = "https://www.beatport.com/cart"
 OUTPUT_FILE = Path(__file__).parent / "cart_tracks.txt"
 SCREENSHOT_DIR = Path(__file__).parent
+# Persistentes Browser-Profil: behält Cloudflare-Freigabe (cf_clearance) + Login
+PROFILE_DIR = Path(__file__).parent / ".browser_profile"
+# Max. Wartezeit (Sekunden) auf manuelle Lösung der Cloudflare-Checkbox
+CLOUDFLARE_MAX_WAIT = 300
 
 # Header-Link bzw. Popup-Link der zum Login auf account.beatport.com führt
 LOGIN_LINK_SELECTORS = [
@@ -85,6 +89,54 @@ def dismiss_cookie_banner(page):
             continue
 
 
+def is_cloudflare_challenge(page):
+    """Erkennt die Cloudflare-'Just a moment...'-Challenge.
+
+    Marker stammen aus der echten Challenge-Seite:
+    - window._cf_chl_opt (eindeutig, existiert auf normalen Seiten nie)
+    - Titel 'Just a moment...'
+    - dynamisch eingefügtes /cdn-cgi/challenge-platform/-Script
+    """
+    try:
+        return bool(page.evaluate(
+            """() => {
+                if (window._cf_chl_opt) return true;
+                if (/just a moment/i.test(document.title || '')) return true;
+                if (document.querySelector('script[src*="/cdn-cgi/challenge-platform/"]')) return true;
+                return false;
+            }"""
+        ))
+    except Exception:
+        return False
+
+
+def wait_through_cloudflare(page):
+    """Wartet, bis eine evtl. Cloudflare-Challenge gelöst ist.
+
+    Die Challenge zeigt eine interaktive Checkbox ('Verify you are human'),
+    die manuell im sichtbaren Browserfenster angeklickt werden muss.
+    """
+    if not is_cloudflare_challenge(page):
+        return
+    print("\n" + "=" * 64)
+    print("  CLOUDFLARE-PRÜFUNG ERKANNT")
+    print("  >> Bitte klicke die Checkbox im geöffneten Browserfenster an. <<")
+    print(f"  Das Skript wartet bis zu {CLOUDFLARE_MAX_WAIT}s auf dich...")
+    print("=" * 64 + "\n")
+    save_screenshot(page, "cloudflare_challenge")
+    waited = 0
+    while waited < CLOUDFLARE_MAX_WAIT:
+        page.wait_for_timeout(2000)
+        waited += 2
+        if not is_cloudflare_challenge(page):
+            print(f"==> Cloudflare-Prüfung bestanden (nach {waited}s).")
+            page.wait_for_timeout(2500)  # echte Seite laden lassen
+            return
+    save_screenshot(page, "cloudflare_timeout")
+    print(f"Fehler: Cloudflare-Prüfung nach {CLOUDFLARE_MAX_WAIT}s nicht gelöst.")
+    sys.exit(1)
+
+
 def is_logged_in(page):
     """Eingeloggt = Header zeigt kein 'Anmelden' mehr."""
     try:
@@ -101,6 +153,7 @@ def login(page, email, password):
     print("==> Öffne Beatport...")
     page.goto(HOME_URL, wait_until="domcontentloaded")
     page.wait_for_timeout(2500)
+    wait_through_cloudflare(page)
 
     dismiss_cookie_banner(page)
     page.wait_for_timeout(500)
@@ -121,6 +174,7 @@ def login(page, email, password):
         page.wait_for_url("**account.beatport.com/**", timeout=15000)
     except PlaywrightTimeout:
         print(f"    Hinweis: URL nicht gewechselt, fahre fort. URL: {page.url}")
+    wait_through_cloudflare(page)
     page.wait_for_selector("input[type='password']", timeout=15000)
 
     print("==> Fülle Login-Formular aus...")
@@ -186,6 +240,7 @@ def extract_cart_links(page):
     print("==> Öffne Warenkorb...")
     page.goto(CART_URL, wait_until="domcontentloaded")
     page.wait_for_timeout(3000)
+    wait_through_cloudflare(page)
 
     if not is_logged_in(page):
         save_screenshot(page, "cart_not_logged_in")
@@ -233,15 +288,27 @@ def main():
     print(f"==> Account: {email}")
 
     with sync_playwright() as p:
-        browser = p.chromium.launch(headless=False)
-        context = browser.new_context(
-            user_agent=(
-                "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
-                "AppleWebKit/537.36 (KHTML, like Gecko) "
-                "Chrome/124.0.0.0 Safari/537.36"
-            )
+        # Persistentes Profil: Cloudflare-Freigabe (cf_clearance) und Login
+        # bleiben erhalten -> Challenge erscheint nur noch selten.
+        # channel="chrome" nutzt das echte installierte Chrome (weniger
+        # Automatisierungs-Merkmale als das gebündelte Chromium).
+        launch_kwargs = dict(
+            user_data_dir=str(PROFILE_DIR),
+            headless=False,
+            args=["--disable-blink-features=AutomationControlled"],
         )
-        page = context.new_page()
+        try:
+            context = p.chromium.launch_persistent_context(channel="chrome", **launch_kwargs)
+        except Exception:
+            print("    Hinweis: echtes Chrome nicht verfügbar, nutze gebündeltes Chromium.")
+            context = p.chromium.launch_persistent_context(**launch_kwargs)
+
+        # navigator.webdriver ausblenden
+        context.add_init_script(
+            "Object.defineProperty(navigator, 'webdriver', {get: () => undefined});"
+        )
+
+        page = context.pages[0] if context.pages else context.new_page()
 
         try:
             login(page, email, password)
@@ -255,7 +322,7 @@ def main():
             save_screenshot(page, "unexpected_error")
             raise
         finally:
-            browser.close()
+            context.close()
 
 
 if __name__ == "__main__":
